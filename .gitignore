@@ -1,0 +1,33 @@
+# Build outputs
+windows/target/
+android/build/
+android/app/build/
+android/.gradle/
+android/captures/
+*.apk
+*.aab
+*.exe
+*.pdb
+
+# Local environment & IDE
+android/local.properties
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Secrets, signing keys, and local runtime state
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+.env
+.env.*
+host.json
+host.json.lock
+host.json.tmp
+settings.json
+settings.json.tmp
+*.log
