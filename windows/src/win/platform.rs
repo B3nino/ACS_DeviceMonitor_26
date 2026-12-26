@@ -22,6 +22,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 pub struct WinPlatform {
     monitor_choice: Option<usize>,
     force_mirror_primary: bool,
+    auto_collapse_vdd_on_idle: bool,
     extend_position: crate::settings::ExtendPosition,
     injector: Injector,
     clipboard: Option<Clipboard>,
@@ -72,6 +73,7 @@ impl WinPlatform {
         Ok(WinPlatform {
             monitor_choice,
             force_mirror_primary,
+            auto_collapse_vdd_on_idle: true,
             extend_position,
             injector: Injector::new(),
             clipboard,
@@ -80,6 +82,11 @@ impl WinPlatform {
             input_notice_sent: false,
             _com: com,
         })
+    }
+
+    pub fn with_auto_collapse(mut self, enabled: bool) -> Self {
+        self.auto_collapse_vdd_on_idle = enabled;
+        self
     }
 
     fn pick(&self, monitors: &[Monitor], mirror: bool) -> usize {
@@ -395,8 +402,10 @@ impl Platform for WinPlatform {
             monitors::restore_mode(&gdi);
         }
         // Clean up any extended VDD monitor when a physical display (HDMI) is present,
-        // gathering windows (e.g. Firefox) back to Primary so nothing stays trapped off-screen.
-        let _ = monitors::set_vdd_attached(false);
+        // gathering all windows (normal, maximized, and minimized) back to Primary so nothing stays trapped off-screen.
+        if self.auto_collapse_vdd_on_idle {
+            let _ = monitors::set_vdd_attached(false);
+        }
     }
 }
 

@@ -203,6 +203,7 @@ mod app {
         auto_connect_usb: bool,
         auto_connect_wifi: bool,
         force_mirror_primary: bool,
+        auto_collapse_vdd_on_idle: bool,
         extend_position: ExtendPosition,
         selected_monitor: Option<usize>,
         preferred_codec: Option<Codec>,
@@ -255,6 +256,7 @@ mod app {
         auto_connect_wifi: bool,
         allow_incoming_android: bool,
         force_mirror_primary: bool,
+        auto_collapse_vdd_on_idle: bool,
         extend_position: ExtendPosition,
         startup_chime: bool,
         selected_monitor: Option<usize>,
@@ -388,6 +390,7 @@ mod app {
                 auto_connect_usb: saved_settings.auto_connect_usb,
                 auto_connect_wifi: saved_settings.auto_connect_wifi,
                 force_mirror_primary: saved_settings.force_mirror_primary,
+                auto_collapse_vdd_on_idle: saved_settings.auto_collapse_vdd_on_idle,
                 extend_position: saved_settings.extend_position,
                 selected_monitor: saved_settings.selected_monitor,
                 preferred_codec,
@@ -437,6 +440,7 @@ mod app {
                 auto_connect_wifi: saved_settings.auto_connect_wifi,
                 allow_incoming_android: saved_settings.allow_incoming_android,
                 force_mirror_primary: saved_settings.force_mirror_primary,
+                auto_collapse_vdd_on_idle: saved_settings.auto_collapse_vdd_on_idle,
                 extend_position: saved_settings.extend_position,
                 startup_chime: saved_settings.startup_chime,
                 selected_monitor: saved_settings.selected_monitor,
@@ -473,6 +477,7 @@ mod app {
                 bg.auto_connect_usb = self.auto_connect_usb;
                 bg.auto_connect_wifi = self.auto_connect_wifi;
                 bg.force_mirror_primary = self.force_mirror_primary;
+                bg.auto_collapse_vdd_on_idle = self.auto_collapse_vdd_on_idle;
                 bg.extend_position = self.extend_position;
                 bg.selected_monitor = self.selected_monitor;
                 bg.preferred_codec = self.preferred_codec;
@@ -484,6 +489,7 @@ mod app {
                 auto_connect_wifi: self.auto_connect_wifi,
                 allow_incoming_android: self.allow_incoming_android,
                 force_mirror_primary: self.force_mirror_primary,
+                auto_collapse_vdd_on_idle: self.auto_collapse_vdd_on_idle,
                 extend_position: self.extend_position,
                 startup_chime: self.startup_chime,
                 stream_audio: self.stream_audio,
@@ -802,6 +808,7 @@ mod app {
             cfg.auto_confirm = true;
             let monitor_idx = self.selected_monitor;
             let force_mirror_primary = self.force_mirror_primary;
+            let auto_collapse_vdd_on_idle = self.auto_collapse_vdd_on_idle;
             let extend_position = self.extend_position;
             let tx = self.tx.clone();
             let ctx = self.ctx.clone();
@@ -822,6 +829,7 @@ mod app {
                             title,
                             monitor_idx,
                             force_mirror_primary,
+                            auto_collapse_vdd_on_idle,
                             extend_position,
                             cfg,
                             handle,
@@ -900,6 +908,7 @@ mod app {
             let cfg = self.session_config();
             let monitor_idx = self.selected_monitor;
             let force_mirror_primary = self.force_mirror_primary;
+            let auto_collapse_vdd_on_idle = self.auto_collapse_vdd_on_idle;
             let extend_position = self.extend_position;
             let tx = self.tx.clone();
             let ctx = self.ctx.clone();
@@ -914,6 +923,7 @@ mod app {
                             title,
                             monitor_idx,
                             force_mirror_primary,
+                            auto_collapse_vdd_on_idle,
                             extend_position,
                             cfg,
                             handle,
@@ -1727,6 +1737,16 @@ mod app {
                     .changed();
                 settings_changed |= ui
                     .checkbox(
+                        &mut self.auto_collapse_vdd_on_idle,
+                        RichText::new("Auto-collapse 2nd VDD & rescue windows when idle")
+                            .color(p.ink),
+                    )
+                    .on_hover_text(
+                        "When a physical monitor is active and no phone is connected, automatically move all windows back to Primary and detach the unused virtual display",
+                    )
+                    .changed();
+                settings_changed |= ui
+                    .checkbox(
                         &mut self.startup_chime,
                         RichText::new("Play ready chime on tray startup").color(p.ink),
                     )
@@ -1969,6 +1989,7 @@ mod app {
         title: String,
         monitor_idx: Option<usize>,
         force_mirror_primary: bool,
+        auto_collapse_vdd_on_idle: bool,
         extend_position: ExtendPosition,
         cfg: SessionConfig,
         handle: SessionHandle,
@@ -1980,7 +2001,8 @@ mod app {
             monitor_idx,
             force_mirror_primary,
             extend_position,
-        )?;
+        )?
+        .with_auto_collapse(auto_collapse_vdd_on_idle);
 
         let prompt_tx = tx.clone();
         let prompt_ctx = ctx.clone();
@@ -2076,6 +2098,7 @@ mod app {
         std::thread::Builder::new()
             .name("acs-autoconnect".into())
             .spawn(move || {
+                let mut last_idle_vdd_check = Instant::now() - Duration::from_secs(5);
                 while !stop.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(1200));
                     if stop.load(Ordering::Relaxed) || busy.load(Ordering::SeqCst) {
@@ -2086,6 +2109,18 @@ mod app {
                         Err(_) => continue,
                     };
                     let now = Instant::now();
+
+                    // 0. Idle Display Watchdog: if a physical monitor (e.g. HDMI) is active alongside
+                    // an unused VDD while no phone is streaming, rescue all windows and detach VDD.
+                    // Headless safety: never detaches VDD when no physical monitor is active.
+                    if cfg_snap.auto_collapse_vdd_on_idle
+                        && last_idle_vdd_check.elapsed() >= Duration::from_secs(3)
+                    {
+                        last_idle_vdd_check = now;
+                        if monitors::collapse_idle_vdd_if_physical_present() {
+                            ctx.request_repaint();
+                        }
+                    }
 
                     // 1. Try USB devices first (lowest latency + silent USB-to-Wi-Fi auto-pairing)
                     if cfg_snap.auto_connect_usb {
@@ -2140,6 +2175,7 @@ mod app {
                                         title,
                                         cfg_snap.selected_monitor,
                                         cfg_snap.force_mirror_primary,
+                                        cfg_snap.auto_collapse_vdd_on_idle,
                                         cfg_snap.extend_position,
                                         cfg,
                                         handle,
@@ -2222,6 +2258,7 @@ mod app {
                                             title,
                                             cfg_snap.selected_monitor,
                                             cfg_snap.force_mirror_primary,
+                                            cfg_snap.auto_collapse_vdd_on_idle,
                                             cfg_snap.extend_position,
                                             cfg,
                                             handle,

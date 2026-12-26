@@ -54,6 +54,8 @@ pub struct AppSettings {
     pub allow_incoming_android: bool,
     #[serde(default)]
     pub force_mirror_primary: bool,
+    #[serde(default = "default_true")]
+    pub auto_collapse_vdd_on_idle: bool,
     #[serde(default)]
     pub extend_position: ExtendPosition,
     #[serde(default = "default_true")]
@@ -75,6 +77,7 @@ impl Default for AppSettings {
             auto_connect_wifi: true,
             allow_incoming_android: true,
             force_mirror_primary: false,
+            auto_collapse_vdd_on_idle: true,
             extend_position: ExtendPosition::Right,
             startup_chime: true,
             stream_audio: false,
@@ -172,10 +175,12 @@ mod tests {
         assert!(s.auto_connect_wifi);
         assert!(s.allow_incoming_android);
         assert!(!s.force_mirror_primary);
+        assert!(s.auto_collapse_vdd_on_idle);
         assert!(s.startup_chime);
         assert!(!s.stream_audio);
 
         s.auto_connect_wifi = false;
+        s.auto_collapse_vdd_on_idle = false;
         s.set_codec(Some(Codec::H264));
         s.save_to(&path).unwrap();
 

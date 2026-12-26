@@ -2,6 +2,12 @@
 
 All notable changes to ACS (Auto Connect Screen - Mini Device Monitor) are documented in this file.
 
+## [2.1.2] - 2026-12-27
+
+### Added
+- **Idle Display Watchdog (`auto_collapse_vdd_on_idle`):** When ACS is idle (no phone connected) and a physical monitor (such as HDMI) is active alongside an unused Virtual Display Driver monitor, ACS automatically rescues all windows back to the Primary monitor and detaches VDD within ~3 seconds. In headless mode (no physical monitor active), VDD stays safely attached so open apps keep running uninterrupted until you reconnect your phone or plug in a physical monitor.
+- **Upgraded Window Rescue (`gather_windows_to_primary`):** Now rescues minimized windows (updating saved `WINDOWPLACEMENT` coordinates without un-minimizing them), preserves maximized (`IsZoomed`) window state, cascades normal rescued windows inside the taskbar-safe work area (`rcWork`), skips tool windows, and performs a post-detach verification pass. Zero changes required to `ACS.apk` (`v2.1.0`).
+
 ## [2.1.1] - 2026-12-25
 
 ### Added

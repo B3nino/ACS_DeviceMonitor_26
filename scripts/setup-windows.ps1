@@ -392,6 +392,7 @@ if (Test-Path $settingsPath -PathType Leaf) {
   "auto_connect_wifi": true,
   "allow_incoming_android": true,
   "force_mirror_primary": false,
+  "auto_collapse_vdd_on_idle": true,
   "extend_position": "right",
   "startup_chime": true,
   "stream_audio": true,

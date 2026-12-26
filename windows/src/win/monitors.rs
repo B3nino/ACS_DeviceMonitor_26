@@ -235,37 +235,114 @@ pub fn restore_mode(gdi_name: &str) {
     }
 }
 
-/// Moves any visible top-level windows trapped on secondary/off-screen monitors back onto the
-/// Primary monitor so apps (e.g., Firefox) are never lost on a detached or hidden display.
+/// Moves any visible top-level windows (including maximized and minimized windows) trapped on
+/// secondary/off-screen monitors back onto the Primary monitor's taskbar-safe work area so apps
+/// (e.g., Firefox, Discord, VS Code) are never lost when a virtual display detaches.
 pub fn gather_windows_to_primary() -> u32 {
     use windows::core::BOOL;
     use windows::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows::Win32::UI::WindowsAndMessaging::*;
 
-    let prim = list()
+    let (prim, work) = list()
         .ok()
-        .and_then(|ms| ms.into_iter().find(|m| m.primary).map(|m| m.rect))
-        .unwrap_or(Rect {
-            x: 0,
-            y: 0,
-            w: 1920,
-            h: 1080,
-        });
+        .and_then(|ms| {
+            ms.into_iter().find(|m| m.primary).map(|m| {
+                let mut mi = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let work = unsafe {
+                    if GetMonitorInfoW(m.hmonitor, &mut mi).as_bool() {
+                        Rect {
+                            x: mi.rcWork.left,
+                            y: mi.rcWork.top,
+                            w: (mi.rcWork.right - mi.rcWork.left).max(640),
+                            h: (mi.rcWork.bottom - mi.rcWork.top).max(480),
+                        }
+                    } else {
+                        m.rect
+                    }
+                };
+                (m.rect, work)
+            })
+        })
+        .unwrap_or((
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080,
+            },
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+        ));
 
     struct Ctx {
         prim: Rect,
+        work: Rect,
         moved: u32,
     }
 
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam.0 as *mut Ctx);
-        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
             return BOOL(1);
         }
         let mut title = [0u16; 128];
         if GetWindowTextW(hwnd, &mut title) <= 0 {
             return BOOL(1);
         }
+
+        let step = ((ctx.moved % 8) as i32) * 32;
+
+        // Minimized windows: clamp their saved restore rectangle back onto the primary work area
+        // without un-minimizing them, so clicking them later restores them onto the main screen.
+        if IsIconic(hwnd).as_bool() {
+            let mut wp = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+                let nr = wp.rcNormalPosition;
+                let w = nr.right - nr.left;
+                let h = nr.bottom - nr.top;
+                if w >= 100 && h >= 80 {
+                    let cx = nr.left + w / 2;
+                    let cy = nr.top + h / 2;
+                    let on_primary = cx >= ctx.prim.x
+                        && cx < ctx.prim.x + ctx.prim.w
+                        && cy >= ctx.prim.y
+                        && cy < ctx.prim.y + ctx.prim.h;
+                    if !on_primary {
+                        let new_w = w.clamp(640, (ctx.work.w - 80).max(640));
+                        let new_h = h.clamp(420, (ctx.work.h - 80).max(420));
+                        let max_x = (ctx.work.x + ctx.work.w - new_w).max(ctx.work.x);
+                        let max_y = (ctx.work.y + ctx.work.h - new_h).max(ctx.work.y);
+                        let nx = (ctx.work.x + 40 + step).min(max_x);
+                        let ny = (ctx.work.y + 32 + step).min(max_y);
+                        wp.rcNormalPosition = RECT {
+                            left: nx,
+                            top: ny,
+                            right: nx + new_w,
+                            bottom: ny + new_h,
+                        };
+                        if SetWindowPlacement(hwnd, &wp).is_ok() {
+                            ctx.moved += 1;
+                        }
+                    }
+                }
+            }
+            return BOOL(1);
+        }
+
         let mut r = RECT::default();
         if GetWindowRect(hwnd, &mut r).is_err() {
             return BOOL(1);
@@ -282,34 +359,67 @@ pub fn gather_windows_to_primary() -> u32 {
             && cy >= ctx.prim.y
             && cy < ctx.prim.y + ctx.prim.h;
         if !on_primary {
-            let new_w = w.clamp(640, (ctx.prim.w - 160).max(640));
-            let new_h = h.clamp(420, (ctx.prim.h - 140).max(420));
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let was_maximized = IsZoomed(hwnd).as_bool();
+            let new_w = w.clamp(640, (ctx.work.w - 80).max(640));
+            let new_h = h.clamp(420, (ctx.work.h - 80).max(420));
+            let max_x = (ctx.work.x + ctx.work.w - new_w).max(ctx.work.x);
+            let max_y = (ctx.work.y + ctx.work.h - new_h).max(ctx.work.y);
+            let nx = (ctx.work.x + 40 + step).min(max_x);
+            let ny = (ctx.work.y + 32 + step).min(max_y);
+            if was_maximized {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
             if SetWindowPos(
                 hwnd,
                 None,
-                ctx.prim.x + 80,
-                ctx.prim.y + 60,
+                nx,
+                ny,
                 new_w,
                 new_h,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             )
             .is_ok()
             {
+                if was_maximized {
+                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                }
                 ctx.moved += 1;
             }
         }
         BOOL(1)
     }
 
-    let mut ctx = Ctx { prim, moved: 0 };
+    let mut ctx = Ctx {
+        prim,
+        work,
+        moved: 0,
+    };
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut _ as isize));
     }
     if ctx.moved > 0 {
-        crate::info!("Gathered {} off-screen window(s) onto primary monitor", ctx.moved);
+        crate::info!(
+            "Gathered {} off-screen window(s) onto primary monitor",
+            ctx.moved
+        );
     }
     ctx.moved
+}
+
+/// Lightweight idle watchdog check: if both a physical monitor (e.g. HDMI) and an unused Virtual
+/// Display Driver monitor are active while no phone is streaming, rescue all windows and detach VDD.
+/// Never touches VDD in headless mode (when no physical monitor is active).
+pub fn collapse_idle_vdd_if_physical_present() -> bool {
+    let Ok(ms) = list() else { return false };
+    let has_vdd = ms.iter().any(|m| m.virtual_display);
+    let has_physical = ms.iter().any(|m| !m.virtual_display);
+    if has_vdd && has_physical {
+        crate::info!(
+            "Idle display watchdog: physical monitor active alongside unused VDD; collapsing to single display"
+        );
+        return set_vdd_attached(false);
+    }
+    false
 }
 
 /// Attaches or detaches the Virtual Display Driver monitor cleanly using SetDisplayConfig.
@@ -406,6 +516,8 @@ pub fn set_vdd_attached(attach: bool) -> bool {
             if r == 0 {
                 crate::info!("Detached unused Virtual Display Driver monitor (1 active GPU display)");
                 std::thread::sleep(std::time::Duration::from_millis(350));
+                // Second pass catches any slow browser/Electron windows that re-anchored during detach.
+                gather_windows_to_primary();
                 return true;
             }
             return false;
