@@ -235,10 +235,10 @@ pub fn restore_mode(gdi_name: &str) {
     }
 }
 
-/// Moves any visible top-level windows (including maximized and minimized windows) trapped on
-/// secondary/off-screen monitors back onto the Primary monitor's taskbar-safe work area so apps
-/// (e.g., Firefox, Discord, VS Code) are never lost when a virtual display detaches.
-pub fn gather_windows_to_primary() -> u32 {
+/// Moves any visible top-level windows (including maximized and minimized windows) whose center
+/// falls inside one of `source_rects` onto the Primary monitor's taskbar-safe work area.
+/// If `source_rects` is empty, rescues any window whose center is outside the Primary monitor.
+pub fn gather_windows_from_rects(source_rects: &[Rect]) -> u32 {
     use windows::core::BOOL;
     use windows::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows::Win32::UI::WindowsAndMessaging::*;
@@ -281,14 +281,29 @@ pub fn gather_windows_to_primary() -> u32 {
             },
         ));
 
-    struct Ctx {
+    struct Ctx<'a> {
         prim: Rect,
         work: Rect,
+        source_rects: &'a [Rect],
         moved: u32,
     }
 
+    fn point_in(x: i32, y: i32, r: Rect) -> bool {
+        x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+    }
+
+    fn should_rescue(cx: i32, cy: i32, ctx: &Ctx<'_>) -> bool {
+        if point_in(cx, cy, ctx.prim) {
+            return false;
+        }
+        if ctx.source_rects.is_empty() {
+            return true;
+        }
+        ctx.source_rects.iter().any(|&sr| point_in(cx, cy, sr))
+    }
+
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let ctx = &mut *(lparam.0 as *mut Ctx);
+        let ctx = &mut *(lparam.0 as *mut Ctx<'_>);
         if !IsWindowVisible(hwnd).as_bool() {
             return BOOL(1);
         }
@@ -317,11 +332,7 @@ pub fn gather_windows_to_primary() -> u32 {
                 if w >= 100 && h >= 80 {
                     let cx = nr.left + w / 2;
                     let cy = nr.top + h / 2;
-                    let on_primary = cx >= ctx.prim.x
-                        && cx < ctx.prim.x + ctx.prim.w
-                        && cy >= ctx.prim.y
-                        && cy < ctx.prim.y + ctx.prim.h;
-                    if !on_primary {
+                    if should_rescue(cx, cy, ctx) {
                         let new_w = w.clamp(640, (ctx.work.w - 80).max(640));
                         let new_h = h.clamp(420, (ctx.work.h - 80).max(420));
                         let max_x = (ctx.work.x + ctx.work.w - new_w).max(ctx.work.x);
@@ -354,11 +365,7 @@ pub fn gather_windows_to_primary() -> u32 {
         }
         let cx = r.left + w / 2;
         let cy = r.top + h / 2;
-        let on_primary = cx >= ctx.prim.x
-            && cx < ctx.prim.x + ctx.prim.w
-            && cy >= ctx.prim.y
-            && cy < ctx.prim.y + ctx.prim.h;
-        if !on_primary {
+        if should_rescue(cx, cy, ctx) {
             let was_maximized = IsZoomed(hwnd).as_bool();
             let new_w = w.clamp(640, (ctx.work.w - 80).max(640));
             let new_h = h.clamp(420, (ctx.work.h - 80).max(420));
@@ -392,6 +399,7 @@ pub fn gather_windows_to_primary() -> u32 {
     let mut ctx = Ctx {
         prim,
         work,
+        source_rects,
         moved: 0,
     };
     unsafe {
@@ -406,20 +414,274 @@ pub fn gather_windows_to_primary() -> u32 {
     ctx.moved
 }
 
-/// Lightweight idle watchdog check: if both a physical monitor (e.g. HDMI) and an unused Virtual
-/// Display Driver monitor are active while no phone is streaming, rescue all windows and detach VDD.
+/// Moves any visible top-level windows (including maximized and minimized windows) trapped on
+/// secondary/off-screen monitors back onto the Primary monitor's taskbar-safe work area.
+pub fn gather_windows_to_primary() -> u32 {
+    gather_windows_from_rects(&[])
+}
+
+/// Lightweight idle watchdog check: if a physical monitor (e.g. HDMI) is active alongside any
+/// unclaimed Virtual Display Driver monitor(s), rescue windows from those unused VDDs and detach
+/// only those unused VDDs (never touching physical monitors or actively claimed device VDDs).
 /// Never touches VDD in headless mode (when no physical monitor is active).
-pub fn collapse_idle_vdd_if_physical_present() -> bool {
+pub fn collapse_idle_vdd_except(claimed: &std::collections::HashSet<String>) -> bool {
     let Ok(ms) = list() else { return false };
-    let has_vdd = ms.iter().any(|m| m.virtual_display);
     let has_physical = ms.iter().any(|m| !m.virtual_display);
-    if has_vdd && has_physical {
-        crate::info!(
-            "Idle display watchdog: physical monitor active alongside unused VDD; collapsing to single display"
-        );
-        return set_vdd_attached(false);
+    if !has_physical {
+        return false;
     }
-    false
+    let unused_vdds: Vec<String> = ms
+        .iter()
+        .filter(|m| m.virtual_display && !claimed.contains(&m.gdi_name))
+        .map(|m| m.gdi_name.clone())
+        .collect();
+    if unused_vdds.is_empty() {
+        return false;
+    }
+    crate::info!(
+        "Idle display watchdog: collapsing {} unused VDD monitor(s) while physical display is active",
+        unused_vdds.len()
+    );
+    let mut detached_any = false;
+    for gdi in unused_vdds {
+        if detach_vdd_monitor(&gdi) {
+            detached_any = true;
+        }
+    }
+    detached_any
+}
+
+/// Finds an unclaimed active VDD monitor, or activates a new available VDD monitor via
+/// `SetDisplayConfig` so N concurrent devices can each claim their own independent virtual screen.
+pub fn attach_available_vdd(claimed: &std::collections::HashSet<String>) -> Option<String> {
+    if let Ok(ms) = list() {
+        if let Some(m) = ms
+            .iter()
+            .find(|m| m.virtual_display && !claimed.contains(&m.gdi_name))
+        {
+            return Some(m.gdi_name.clone());
+        }
+    }
+
+    let before_vdds: std::collections::HashSet<String> = list()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|m| m.virtual_display)
+        .map(|m| m.gdi_name)
+        .collect();
+
+    unsafe {
+        let (mut np, mut nm) = (0u32, 0u32);
+        if GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &mut np, &mut nm) != ERROR_SUCCESS {
+            return None;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+        if QueryDisplayConfig(
+            QDC_ALL_PATHS,
+            &mut np,
+            paths.as_mut_ptr(),
+            &mut nm,
+            modes.as_mut_ptr(),
+            None,
+        ) != ERROR_SUCCESS
+        {
+            return None;
+        }
+        paths.truncate(np as usize);
+
+        let mut used_sources: Vec<(i32, u32, u32)> = Vec::new();
+        let mut active_targets: Vec<(i32, u32, u32)> = Vec::new();
+        let mut inactive_vdd_indices: Vec<usize> = Vec::new();
+
+        for (idx, p) in paths.iter().enumerate() {
+            let active = (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+            let tgt_key = (
+                p.targetInfo.adapterId.HighPart,
+                p.targetInfo.adapterId.LowPart,
+                p.targetInfo.id,
+            );
+            if active {
+                used_sources.push((
+                    p.sourceInfo.adapterId.HighPart,
+                    p.sourceInfo.adapterId.LowPart,
+                    p.sourceInfo.id,
+                ));
+                active_targets.push(tgt_key);
+                continue;
+            }
+            if !p.targetInfo.targetAvailable.as_bool() {
+                continue;
+            }
+            let mut tgt = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+            tgt.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+            tgt.header.size = size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+            tgt.header.adapterId = p.targetInfo.adapterId;
+            tgt.header.id = p.targetInfo.id;
+            let is_vdd = if DisplayConfigGetDeviceInfo(&mut tgt.header) == 0 {
+                let edid_valid = tgt.flags.Anonymous.value & 0x2 != 0;
+                let edid = edid_valid.then_some((tgt.edidManufactureId, tgt.edidProductCodeId));
+                vdd::is_vdd_monitor(
+                    &wide(&tgt.monitorFriendlyDeviceName),
+                    &wide(&tgt.monitorDevicePath),
+                    edid,
+                )
+            } else {
+                false
+            };
+            if is_vdd {
+                inactive_vdd_indices.push(idx);
+            }
+        }
+
+        // Pick an inactive VDD path whose target isn't already active and whose source isn't used.
+        let chosen = inactive_vdd_indices
+            .iter()
+            .copied()
+            .find(|&idx| {
+                let p = &paths[idx];
+                let tgt_key = (
+                    p.targetInfo.adapterId.HighPart,
+                    p.targetInfo.adapterId.LowPart,
+                    p.targetInfo.id,
+                );
+                let src_key = (
+                    p.sourceInfo.adapterId.HighPart,
+                    p.sourceInfo.adapterId.LowPart,
+                    p.sourceInfo.id,
+                );
+                !active_targets.contains(&tgt_key) && !used_sources.contains(&src_key)
+            })
+            .or_else(|| {
+                inactive_vdd_indices.iter().copied().find(|&idx| {
+                    let p = &paths[idx];
+                    let tgt_key = (
+                        p.targetInfo.adapterId.HighPart,
+                        p.targetInfo.adapterId.LowPart,
+                        p.targetInfo.id,
+                    );
+                    !active_targets.contains(&tgt_key)
+                })
+            })?;
+
+        let mut active_paths: Vec<DISPLAYCONFIG_PATH_INFO> = paths
+            .iter()
+            .filter(|p| (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0)
+            .copied()
+            .collect();
+        let mut new_path = paths[chosen];
+        new_path.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+        active_paths.push(new_path);
+        for p in &mut active_paths {
+            p.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        }
+        let r = SetDisplayConfig(
+            Some(&active_paths),
+            None,
+            SDC_APPLY
+                | SDC_USE_SUPPLIED_DISPLAY_CONFIG
+                | SDC_ALLOW_CHANGES
+                | SDC_SAVE_TO_DATABASE,
+        );
+        if r != 0 {
+            return None;
+        }
+        crate::info!("Activated Virtual Display Driver monitor for extended session");
+        std::thread::sleep(std::time::Duration::from_millis(450));
+    }
+
+    let after = list().ok()?;
+    after
+        .iter()
+        .find(|m| m.virtual_display && !before_vdds.contains(&m.gdi_name) && !claimed.contains(&m.gdi_name))
+        .or_else(|| {
+            after
+                .iter()
+                .find(|m| m.virtual_display && !claimed.contains(&m.gdi_name))
+        })
+        .map(|m| m.gdi_name.clone())
+}
+
+/// Detaches a single specific Virtual Display Driver monitor (`gdi_name`), rescuing ONLY windows
+/// on that monitor so other physical monitors and other active device monitors remain untouched.
+/// Safety guard: never detaches if it is the sole active display (headless safety).
+pub fn detach_vdd_monitor(gdi_name: &str) -> bool {
+    let Ok(ms) = list() else { return false };
+    let Some(target) = ms
+        .iter()
+        .find(|m| m.virtual_display && m.gdi_name == gdi_name)
+    else {
+        return true;
+    };
+    let other_active = ms.iter().filter(|m| m.gdi_name != gdi_name).count();
+    if other_active == 0 {
+        return false;
+    }
+    let target_rect = target.rect;
+    gather_windows_from_rects(&[target_rect]);
+
+    unsafe {
+        let (mut np, mut nm) = (0u32, 0u32);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) != ERROR_SUCCESS {
+            return false;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+        if QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut np,
+            paths.as_mut_ptr(),
+            &mut nm,
+            modes.as_mut_ptr(),
+            None,
+        ) != ERROR_SUCCESS
+        {
+            return false;
+        }
+        paths.truncate(np as usize);
+
+        let mut remaining: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::with_capacity(paths.len());
+        let mut removed = false;
+        for p in paths {
+            let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+            src.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            src.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+            src.header.adapterId = p.sourceInfo.adapterId;
+            src.header.id = p.sourceInfo.id;
+            let src_gdi = if DisplayConfigGetDeviceInfo(&mut src.header) == 0 {
+                wide(&src.viewGdiDeviceName)
+            } else {
+                String::new()
+            };
+            if src_gdi == gdi_name {
+                removed = true;
+                continue;
+            }
+            let mut keep = p;
+            keep.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            keep.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            remaining.push(keep);
+        }
+        if !removed || remaining.is_empty() {
+            return false;
+        }
+        let r = SetDisplayConfig(
+            Some(&remaining),
+            None,
+            SDC_APPLY
+                | SDC_USE_SUPPLIED_DISPLAY_CONFIG
+                | SDC_ALLOW_CHANGES
+                | SDC_SAVE_TO_DATABASE,
+        );
+        if r == 0 {
+            crate::info!("Detached Virtual Display Driver monitor {gdi_name}");
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            gather_windows_from_rects(&[target_rect]);
+            return true;
+        }
+        false
+    }
 }
 
 /// Attaches or detaches the Virtual Display Driver monitor cleanly using SetDisplayConfig.
@@ -491,7 +753,16 @@ pub fn set_vdd_attached(attach: bool) -> bool {
             if !vdd_indices.iter().any(|(_, active, _)| *active) {
                 return true;
             }
-            gather_windows_to_primary();
+            // Rescue ONLY windows sitting on active VDD monitors so physical secondary monitors stay untouched.
+            let vdd_rects: Vec<Rect> = list()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| m.virtual_display)
+                .map(|m| m.rect)
+                .collect();
+            if !vdd_rects.is_empty() {
+                gather_windows_from_rects(&vdd_rects);
+            }
             let mut active_paths: Vec<DISPLAYCONFIG_PATH_INFO> = paths
                 .iter()
                 .enumerate()
@@ -514,10 +785,11 @@ pub fn set_vdd_attached(attach: bool) -> bool {
                     | SDC_SAVE_TO_DATABASE,
             );
             if r == 0 {
-                crate::info!("Detached unused Virtual Display Driver monitor (1 active GPU display)");
+                crate::info!("Detached unused Virtual Display Driver monitor(s)");
                 std::thread::sleep(std::time::Duration::from_millis(350));
-                // Second pass catches any slow browser/Electron windows that re-anchored during detach.
-                gather_windows_to_primary();
+                if !vdd_rects.is_empty() {
+                    gather_windows_from_rects(&vdd_rects);
+                }
                 return true;
             }
             return false;
@@ -572,9 +844,10 @@ pub fn set_vdd_attached(attach: bool) -> bool {
     }
 }
 
-/// Positions the active Virtual Display Driver monitor relative to the Primary monitor
-/// (`Left`, `Right`, `Top`, or `Bottom`) using Windows `SetDisplayConfig`.
-pub fn position_vdd(pos: crate::settings::ExtendPosition) -> bool {
+/// Positions a specific active Virtual Display Driver monitor (`target_gdi`, or the first active
+/// VDD if `None`) on the requested outer edge (`Left`, `Right`, `Top`, or `Bottom`) without
+/// overlapping existing physical or virtual monitors — so 2nd, 3rd, 4th+ monitors tile cleanly.
+pub fn position_vdd_by_gdi(target_gdi: Option<&str>, pos: crate::settings::ExtendPosition) -> bool {
     use crate::settings::ExtendPosition;
     unsafe {
         let (mut np, mut nm) = (0u32, 0u32);
@@ -599,12 +872,24 @@ pub fn position_vdd(pos: crate::settings::ExtendPosition) -> bool {
 
         let mut primary_mode_idx: Option<usize> = None;
         let mut vdd_mode_idx: Option<usize> = None;
+        let mut other_mode_indices: Vec<usize> = Vec::new();
 
         for p in &paths {
             let src_idx = p.sourceInfo.Anonymous.modeInfoIdx as usize;
             if src_idx >= modes.len() {
                 continue;
             }
+            let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+            src.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            src.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+            src.header.adapterId = p.sourceInfo.adapterId;
+            src.header.id = p.sourceInfo.id;
+            let src_gdi = if DisplayConfigGetDeviceInfo(&mut src.header) == 0 {
+                wide(&src.viewGdiDeviceName)
+            } else {
+                String::new()
+            };
+
             let mut tgt = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
             tgt.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
             tgt.header.size = size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
@@ -621,9 +906,16 @@ pub fn position_vdd(pos: crate::settings::ExtendPosition) -> bool {
             } else {
                 false
             };
-            if is_vdd {
+
+            let is_target_vdd = match target_gdi {
+                Some(want) => src_gdi == want,
+                None => is_vdd && vdd_mode_idx.is_none(),
+            };
+
+            if is_target_vdd {
                 vdd_mode_idx = Some(src_idx);
             } else {
+                other_mode_indices.push(src_idx);
                 let sm = modes[src_idx].Anonymous.sourceMode;
                 if sm.position.x == 0 && sm.position.y == 0 {
                     primary_mode_idx = Some(src_idx);
@@ -646,11 +938,24 @@ pub fn position_vdd(pos: crate::settings::ExtendPosition) -> bool {
         let (vw, vh) = (v_sm.width as i32, v_sm.height as i32);
         let (px, py) = (p_sm.position.x, p_sm.position.y);
 
+        // Compute outer bounds of all OTHER active monitors so 3rd/4th+ displays never overlap.
+        let mut min_x = px;
+        let mut max_x = px + pw;
+        let mut min_y = py;
+        let mut max_y = py + ph;
+        for &oi in &other_mode_indices {
+            let sm = modes[oi].Anonymous.sourceMode;
+            min_x = min_x.min(sm.position.x);
+            max_x = max_x.max(sm.position.x + sm.width as i32);
+            min_y = min_y.min(sm.position.y);
+            max_y = max_y.max(sm.position.y + sm.height as i32);
+        }
+
         let (nx, ny) = match pos {
-            ExtendPosition::Right => (px + pw, py),
-            ExtendPosition::Left => (px - vw, py),
-            ExtendPosition::Top => (px + (pw - vw) / 2, py - vh),
-            ExtendPosition::Bottom => (px + (pw - vw) / 2, py + ph),
+            ExtendPosition::Right => (max_x, py),
+            ExtendPosition::Left => (min_x - vw, py),
+            ExtendPosition::Top => (px + (pw - vw) / 2, min_y - vh),
+            ExtendPosition::Bottom => (px + (pw - vw) / 2, max_y),
         };
 
         if v_sm.position.x == nx && v_sm.position.y == ny {
@@ -670,7 +975,8 @@ pub fn position_vdd(pos: crate::settings::ExtendPosition) -> bool {
         );
         if r == 0 {
             crate::info!(
-                "Positioned Virtual Display Driver to {} ({nx}, {ny})",
+                "Positioned Virtual Display Driver ({}) to {} ({nx}, {ny})",
+                target_gdi.unwrap_or("default"),
                 pos.label()
             );
             std::thread::sleep(std::time::Duration::from_millis(250));
@@ -678,4 +984,9 @@ pub fn position_vdd(pos: crate::settings::ExtendPosition) -> bool {
         }
         false
     }
+}
+
+/// Positions the first active Virtual Display Driver monitor relative to the Primary monitor.
+pub fn position_vdd(pos: crate::settings::ExtendPosition) -> bool {
+    position_vdd_by_gdi(None, pos)
 }

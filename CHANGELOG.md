@@ -2,6 +2,13 @@
 
 All notable changes to ACS (Auto Connect Screen - Mini Device Monitor) are documented in this file.
 
+## [2.2.0] - 2026-12-29
+
+### Added
+- **Unlimited Multi-Device Extended Monitors (2nd, 3rd, 4th+ Displays):** Replaced single-session host locking with concurrent per-device sessions (`active_keys` + shared `claimed_vdds`), allowing multiple Android devices over USB-C and Wi-Fi to stream simultaneously, each claiming its own independent Virtual Display Driver monitor (up to your GPU and `vdd_settings.xml` `<count>` limit).
+- **Non-Overlapping Multi-Monitor Edge Tiling:** Upgraded `position_vdd_by_gdi()` to compute the outer bounding box of all other active monitors so 2nd, 3rd, and 4th+ virtual displays tile cleanly on the requested edge (`Left`, `Right`, `Top`, or `Bottom`) without overlapping.
+- **Targeted Per-Monitor Window Rescue:** Disconnecting one extended device now rescues windows strictly from that device's detaching virtual display (`gather_windows_from_rects`) without disturbing secondary physical monitors or other connected Android displays. Zero changes required to `ACS.apk` (`v2.1.0`).
+
 ## [2.1.2] - 2026-12-27
 
 ### Added

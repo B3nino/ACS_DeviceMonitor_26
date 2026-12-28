@@ -239,7 +239,8 @@ mod app {
         usb_snapshot: Arc<Mutex<UsbSnapshot>>,
         usb_stop: Arc<AtomicBool>,
         bg_settings: Arc<Mutex<BgSettings>>,
-        bg_busy: Arc<AtomicBool>,
+        active_keys: Arc<Mutex<std::collections::HashSet<String>>>,
+        claimed_vdds: Arc<Mutex<std::collections::HashSet<String>>>,
         bg_retry_after: Arc<Mutex<HashMap<String, Instant>>>,
         monitors: Vec<MonitorItem>,
 
@@ -397,14 +398,16 @@ mod app {
                 stream_audio: saved_settings.stream_audio,
                 sync_clipboard: saved_settings.sync_clipboard,
             }));
-            let bg_busy = Arc::new(AtomicBool::new(false));
+            let active_keys = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
+            let claimed_vdds = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
             let bg_retry_after = Arc::new(Mutex::new(HashMap::<String, Instant>::new()));
 
             spawn_auto_connect_worker(
                 usb_snapshot.clone(),
                 wifi_monitor.clone(),
                 bg_settings.clone(),
-                bg_busy.clone(),
+                active_keys.clone(),
+                claimed_vdds.clone(),
                 bg_retry_after.clone(),
                 usb_stop.clone(),
                 tx.clone(),
@@ -426,7 +429,8 @@ mod app {
                 usb_snapshot,
                 usb_stop,
                 bg_settings,
-                bg_busy,
+                active_keys,
+                claimed_vdds,
                 bg_retry_after,
                 monitors,
                 sessions: BTreeMap::new(),
@@ -585,8 +589,8 @@ mod app {
                     }
                     UiEvent::SessionEnded { key, error } => {
                         let removed = self.sessions.remove(&key);
-                        if self.sessions.is_empty() {
-                            self.bg_busy.store(false, Ordering::SeqCst);
+                        if let Ok(mut keys) = self.active_keys.lock() {
+                            keys.remove(&key);
                         }
                         let silent_idle_probe = removed
                             .as_ref()
@@ -780,7 +784,9 @@ mod app {
             if self.sessions.contains_key(&key) {
                 return;
             }
-            self.bg_busy.store(true, Ordering::SeqCst);
+            if let Ok(mut keys) = self.active_keys.lock() {
+                keys.insert(key.clone());
+            }
             self.usb_retry_after.remove(&device.serial);
             if !auto_probe {
                 self.last_error = None;
@@ -810,6 +816,8 @@ mod app {
             let force_mirror_primary = self.force_mirror_primary;
             let auto_collapse_vdd_on_idle = self.auto_collapse_vdd_on_idle;
             let extend_position = self.extend_position;
+            let claimed_vdds = self.claimed_vdds.clone();
+            let active_keys = self.active_keys.clone();
             let tx = self.tx.clone();
             let ctx = self.ctx.clone();
 
@@ -831,6 +839,7 @@ mod app {
                             force_mirror_primary,
                             auto_collapse_vdd_on_idle,
                             extend_position,
+                            claimed_vdds,
                             cfg,
                             handle,
                             tx.clone(),
@@ -844,6 +853,9 @@ mod app {
                         Ok(err) => err,
                         Err(e) => Some(format!("{e:#}")),
                     };
+                    if let Ok(mut keys) = active_keys.lock() {
+                        keys.remove(&key);
+                    }
                     let _ = tx.send(UiEvent::SessionEnded { key, error });
                     ctx.request_repaint();
                 })
@@ -888,7 +900,9 @@ mod app {
             if self.sessions.contains_key(&key) {
                 return;
             }
-            self.bg_busy.store(true, Ordering::SeqCst);
+            if let Ok(mut keys) = self.active_keys.lock() {
+                keys.insert(key.clone());
+            }
             if !auto_probe {
                 self.last_error = None;
             }
@@ -910,6 +924,8 @@ mod app {
             let force_mirror_primary = self.force_mirror_primary;
             let auto_collapse_vdd_on_idle = self.auto_collapse_vdd_on_idle;
             let extend_position = self.extend_position;
+            let claimed_vdds = self.claimed_vdds.clone();
+            let active_keys = self.active_keys.clone();
             let tx = self.tx.clone();
             let ctx = self.ctx.clone();
 
@@ -925,6 +941,7 @@ mod app {
                             force_mirror_primary,
                             auto_collapse_vdd_on_idle,
                             extend_position,
+                            claimed_vdds,
                             cfg,
                             handle,
                             tx.clone(),
@@ -935,6 +952,9 @@ mod app {
                         Ok(err) => err,
                         Err(e) => Some(format!("{e:#}")),
                     };
+                    if let Ok(mut keys) = active_keys.lock() {
+                        keys.remove(&key);
+                    }
                     let _ = tx.send(UiEvent::SessionEnded { key, error });
                     ctx.request_repaint();
                 })
@@ -965,15 +985,23 @@ mod app {
         }
 
         fn accept_android_connection(&mut self) {
-            let Some((_, rx)) = &self.incoming else {
-                return;
-            };
-            if let Ok(stream) = rx.try_recv() {
-                if !self.quitting && self.sessions.is_empty() {
-                    self.start_network_session("incoming".into(), "Android".into(), false, || {
-                        Ok(Endpoint::Incoming(stream))
-                    });
+            let mut pending = Vec::new();
+            if let Some((_, rx)) = &self.incoming {
+                while let Ok(stream) = rx.try_recv() {
+                    pending.push(stream);
                 }
+            }
+            for stream in pending {
+                if self.quitting {
+                    break;
+                }
+                let peer_tag = stream
+                    .peer_addr()
+                    .map(|a| a.ip().to_string())
+                    .unwrap_or_else(|_| "android".into());
+                let key = format!("incoming:{peer_tag}");
+                let title = format!("Android ({peer_tag})");
+                self.start_network_session(key, title, false, || Ok(Endpoint::Incoming(stream)));
             }
         }
 
@@ -1991,6 +2019,7 @@ mod app {
         force_mirror_primary: bool,
         auto_collapse_vdd_on_idle: bool,
         extend_position: ExtendPosition,
+        claimed_vdds: Arc<Mutex<std::collections::HashSet<String>>>,
         cfg: SessionConfig,
         handle: SessionHandle,
         tx: Sender<UiEvent>,
@@ -2002,7 +2031,8 @@ mod app {
             force_mirror_primary,
             extend_position,
         )?
-        .with_auto_collapse(auto_collapse_vdd_on_idle);
+        .with_auto_collapse(auto_collapse_vdd_on_idle)
+        .with_claimed_vdds(claimed_vdds);
 
         let prompt_tx = tx.clone();
         let prompt_ctx = ctx.clone();
@@ -2089,7 +2119,8 @@ mod app {
         usb_snapshot: Arc<Mutex<UsbSnapshot>>,
         wifi_monitor: Option<Arc<WifiMonitor>>,
         settings: Arc<Mutex<BgSettings>>,
-        busy: Arc<AtomicBool>,
+        active_keys: Arc<Mutex<std::collections::HashSet<String>>>,
+        claimed_vdds: Arc<Mutex<std::collections::HashSet<String>>>,
         retry_after: Arc<Mutex<HashMap<String, Instant>>>,
         stop: Arc<AtomicBool>,
         tx: Sender<UiEvent>,
@@ -2101,7 +2132,7 @@ mod app {
                 let mut last_idle_vdd_check = Instant::now() - Duration::from_secs(5);
                 while !stop.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(1200));
-                    if stop.load(Ordering::Relaxed) || busy.load(Ordering::SeqCst) {
+                    if stop.load(Ordering::Relaxed) {
                         continue;
                     }
                     let cfg_snap = match settings.lock() {
@@ -2111,43 +2142,152 @@ mod app {
                     let now = Instant::now();
 
                     // 0. Idle Display Watchdog: if a physical monitor (e.g. HDMI) is active alongside
-                    // an unused VDD while no phone is streaming, rescue all windows and detach VDD.
-                    // Headless safety: never detaches VDD when no physical monitor is active.
+                    // any unclaimed/unused VDD(s), rescue windows from those unused VDDs and detach them.
+                    // Never touches actively claimed device VDDs or headless sole-display VDD.
                     if cfg_snap.auto_collapse_vdd_on_idle
                         && last_idle_vdd_check.elapsed() >= Duration::from_secs(3)
                     {
                         last_idle_vdd_check = now;
-                        if monitors::collapse_idle_vdd_if_physical_present() {
+                        let claimed_snap = claimed_vdds
+                            .lock()
+                            .map(|g| g.clone())
+                            .unwrap_or_default();
+                        if monitors::collapse_idle_vdd_except(&claimed_snap) {
                             ctx.request_repaint();
                         }
                     }
 
-                    // 1. Try USB devices first (lowest latency + silent USB-to-Wi-Fi auto-pairing)
+                    // 1. Auto-connect ALL available USB devices concurrently (lowest latency + silent pairing)
                     if cfg_snap.auto_connect_usb {
                         let devices = usb_snapshot
                             .lock()
                             .map(|s| s.devices.clone())
                             .unwrap_or_default();
-                        let candidate = devices.into_iter().find(|d| {
-                            if d.is_network_transport() {
-                                return false;
+                        for dev in devices {
+                            if dev.is_network_transport() {
+                                continue;
                             }
-                            let key = format!("usb:{}", d.serial);
+                            let key = format!("usb:{}", dev.serial);
                             let blocked = retry_after
                                 .lock()
                                 .ok()
                                 .and_then(|m| m.get(&key).copied())
                                 .is_some_and(|until| until > now);
-                            !blocked
-                        });
-                        if let Some(dev) = candidate {
-                            if busy
-                                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                                .is_ok()
-                            {
-                                let key = format!("usb:{}", dev.serial);
-                                let title =
-                                    dev.model.clone().unwrap_or_else(|| dev.serial.clone());
+                            if blocked {
+                                continue;
+                            }
+                            let inserted = active_keys
+                                .lock()
+                                .map(|mut k| k.insert(key.clone()))
+                                .unwrap_or(false);
+                            if !inserted {
+                                continue;
+                            }
+
+                            let title = dev.model.clone().unwrap_or_else(|| dev.serial.clone());
+                            let handle = SessionHandle::default();
+                            let _ = tx.send(UiEvent::SessionStarted {
+                                key: key.clone(),
+                                title: title.clone(),
+                                handle: handle.clone(),
+                                auto_probe: true,
+                            });
+                            let cfg = SessionConfig {
+                                host_name: host_name(),
+                                auto_confirm: true,
+                                codec: cfg_snap.preferred_codec,
+                                clipboard: cfg_snap.sync_clipboard,
+                                audio: cfg_snap.stream_audio,
+                                duration: None,
+                            };
+                            let cfg_snap_c = cfg_snap.clone();
+                            let active_keys_c = active_keys.clone();
+                            let claimed_vdds_c = claimed_vdds.clone();
+                            let retry_after_c = retry_after.clone();
+                            let tx_c = tx.clone();
+                            let ctx_c = ctx.clone();
+                            let serial = dev.serial.clone();
+
+                            std::thread::Builder::new()
+                                .name(format!("acs-auto-usb-{serial}"))
+                                .spawn(move || {
+                                    let outcome: anyhow::Result<Option<String>> = (|| {
+                                        let adb = Adb::locate().ok_or_else(|| {
+                                            anyhow::anyhow!("adb not found")
+                                        })?;
+                                        let port = adb.forward(&serial, DEFAULT_PORT)?;
+                                        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+                                        let res = run_gui_session(
+                                            Endpoint::Dial(addr),
+                                            key.clone(),
+                                            title,
+                                            cfg_snap_c.selected_monitor,
+                                            cfg_snap_c.force_mirror_primary,
+                                            cfg_snap_c.auto_collapse_vdd_on_idle,
+                                            cfg_snap_c.extend_position,
+                                            claimed_vdds_c,
+                                            cfg,
+                                            handle,
+                                            tx_c.clone(),
+                                            ctx_c.clone(),
+                                        );
+                                        adb.remove_forward(&serial, port);
+                                        res
+                                    })();
+                                    let error = match outcome {
+                                        Ok(err) => err,
+                                        Err(e) => Some(format!("{e:#}")),
+                                    };
+                                    let backoff = if error.is_some() { 2 } else { 15 };
+                                    if let Ok(mut map) = retry_after_c.lock() {
+                                        map.insert(
+                                            key.clone(),
+                                            Instant::now() + Duration::from_secs(backoff),
+                                        );
+                                    }
+                                    if let Ok(mut k) = active_keys_c.lock() {
+                                        k.remove(&key);
+                                    }
+                                    let _ = tx_c.send(UiEvent::SessionEnded { key, error });
+                                    ctx_c.request_repaint();
+                                })
+                                .ok();
+                        }
+                    }
+
+                    // 2. Auto-connect ALL paired Wi-Fi devices discovered via mDNS concurrently
+                    if cfg_snap.auto_connect_wifi {
+                        if let Some(mon) = &wifi_monitor {
+                            let paired = load_paired_devices();
+                            let devices = mon.devices();
+                            for dev in devices {
+                                let Some(id) = dev.device_id.as_deref() else {
+                                    continue;
+                                };
+                                if !paired.contains_key(id) {
+                                    continue;
+                                }
+                                let Some(addr) = dev.addrs.first().copied() else {
+                                    continue;
+                                };
+                                let key = format!("net:{}", dev.name);
+                                let blocked = retry_after
+                                    .lock()
+                                    .ok()
+                                    .and_then(|m| m.get(&key).copied())
+                                    .is_some_and(|until| until > now);
+                                if blocked {
+                                    continue;
+                                }
+                                let inserted = active_keys
+                                    .lock()
+                                    .map(|mut k| k.insert(key.clone()))
+                                    .unwrap_or(false);
+                                if !inserted {
+                                    continue;
+                                }
+
+                                let title = dev.name.clone();
                                 let handle = SessionHandle::default();
                                 let _ = tx.send(UiEvent::SessionStarted {
                                     key: key.clone(),
@@ -2157,130 +2297,54 @@ mod app {
                                 });
                                 let cfg = SessionConfig {
                                     host_name: host_name(),
-                                    auto_confirm: true,
+                                    auto_confirm: false,
                                     codec: cfg_snap.preferred_codec,
                                     clipboard: cfg_snap.sync_clipboard,
                                     audio: cfg_snap.stream_audio,
                                     duration: None,
                                 };
-                                let outcome: anyhow::Result<Option<String>> = (|| {
-                                    let adb = Adb::locate().ok_or_else(|| {
-                                        anyhow::anyhow!("adb not found")
-                                    })?;
-                                    let port = adb.forward(&dev.serial, DEFAULT_PORT)?;
-                                    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-                                    let res = run_gui_session(
-                                        Endpoint::Dial(addr),
-                                        key.clone(),
-                                        title,
-                                        cfg_snap.selected_monitor,
-                                        cfg_snap.force_mirror_primary,
-                                        cfg_snap.auto_collapse_vdd_on_idle,
-                                        cfg_snap.extend_position,
-                                        cfg,
-                                        handle,
-                                        tx.clone(),
-                                        ctx.clone(),
-                                    );
-                                    adb.remove_forward(&dev.serial, port);
-                                    res
-                                })();
-                                let error = match outcome {
-                                    Ok(err) => err,
-                                    Err(e) => Some(format!("{e:#}")),
-                                };
-                                let backoff = if error.is_some() { 2 } else { 15 };
-                                if let Ok(mut map) = retry_after.lock() {
-                                    map.insert(
-                                        key.clone(),
-                                        Instant::now() + Duration::from_secs(backoff),
-                                    );
-                                }
-                                busy.store(false, Ordering::SeqCst);
-                                let _ = tx.send(UiEvent::SessionEnded { key, error });
-                                ctx.request_repaint();
-                                continue;
-                            }
-                        }
-                    }
+                                let cfg_snap_c = cfg_snap.clone();
+                                let active_keys_c = active_keys.clone();
+                                let claimed_vdds_c = claimed_vdds.clone();
+                                let retry_after_c = retry_after.clone();
+                                let tx_c = tx.clone();
+                                let ctx_c = ctx.clone();
 
-                    // 2. Try paired Wi-Fi devices discovered via mDNS
-                    if cfg_snap.auto_connect_wifi {
-                        if let Some(mon) = &wifi_monitor {
-                            let paired = load_paired_devices();
-                            let devices = mon.devices();
-                            let candidate = devices.into_iter().find(|d| {
-                                let Some(id) = d.device_id.as_deref() else {
-                                    return false;
-                                };
-                                if !paired.contains_key(id) || d.addrs.is_empty() {
-                                    return false;
-                                }
-                                let key = format!("net:{}", d.name);
-                                let blocked = retry_after
-                                    .lock()
-                                    .ok()
-                                    .and_then(|m| m.get(&key).copied())
-                                    .is_some_and(|until| until > now);
-                                !blocked
-                            });
-                            if let Some(dev) = candidate {
-                                if let Some(addr) = dev.addrs.first().copied() {
-                                    if busy
-                                        .compare_exchange(
-                                            false,
-                                            true,
-                                            Ordering::SeqCst,
-                                            Ordering::SeqCst,
-                                        )
-                                        .is_ok()
-                                    {
-                                        let key = format!("net:{}", dev.name);
-                                        let title = dev.name.clone();
-                                        let handle = SessionHandle::default();
-                                        let _ = tx.send(UiEvent::SessionStarted {
-                                            key: key.clone(),
-                                            title: title.clone(),
-                                            handle: handle.clone(),
-                                            auto_probe: true,
-                                        });
-                                        let cfg = SessionConfig {
-                                            host_name: host_name(),
-                                            auto_confirm: false,
-                                            codec: cfg_snap.preferred_codec,
-                                            clipboard: cfg_snap.sync_clipboard,
-                                            audio: cfg_snap.stream_audio,
-                                            duration: None,
-                                        };
+                                std::thread::Builder::new()
+                                    .name("acs-auto-wifi".into())
+                                    .spawn(move || {
                                         let outcome = run_gui_session(
                                             Endpoint::Dial(addr),
                                             key.clone(),
                                             title,
-                                            cfg_snap.selected_monitor,
-                                            cfg_snap.force_mirror_primary,
-                                            cfg_snap.auto_collapse_vdd_on_idle,
-                                            cfg_snap.extend_position,
+                                            cfg_snap_c.selected_monitor,
+                                            cfg_snap_c.force_mirror_primary,
+                                            cfg_snap_c.auto_collapse_vdd_on_idle,
+                                            cfg_snap_c.extend_position,
+                                            claimed_vdds_c,
                                             cfg,
                                             handle,
-                                            tx.clone(),
-                                            ctx.clone(),
+                                            tx_c.clone(),
+                                            ctx_c.clone(),
                                         );
                                         let error = match outcome {
                                             Ok(err) => err,
                                             Err(e) => Some(format!("{e:#}")),
                                         };
                                         let backoff = if error.is_some() { 2 } else { 15 };
-                                        if let Ok(mut map) = retry_after.lock() {
+                                        if let Ok(mut map) = retry_after_c.lock() {
                                             map.insert(
                                                 key.clone(),
                                                 Instant::now() + Duration::from_secs(backoff),
                                             );
                                         }
-                                        busy.store(false, Ordering::SeqCst);
-                                        let _ = tx.send(UiEvent::SessionEnded { key, error });
-                                        ctx.request_repaint();
-                                    }
-                                }
+                                        if let Ok(mut k) = active_keys_c.lock() {
+                                            k.remove(&key);
+                                        }
+                                        let _ = tx_c.send(UiEvent::SessionEnded { key, error });
+                                        ctx_c.request_repaint();
+                                    })
+                                    .ok();
                             }
                         }
                     }

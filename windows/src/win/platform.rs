@@ -15,6 +15,8 @@ use crate::platform::{
 use crate::proto::messages::{host_caps, notice, stream_flags, Codec, InputEvent, Message, Notice};
 use crate::util::now_us;
 use anyhow::{anyhow, bail, Context};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_ROTATION_IDENTITY;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -24,6 +26,8 @@ pub struct WinPlatform {
     force_mirror_primary: bool,
     auto_collapse_vdd_on_idle: bool,
     extend_position: crate::settings::ExtendPosition,
+    claimed_vdds: Arc<Mutex<HashSet<String>>>,
+    claimed_vdd_gdi: Option<String>,
     injector: Injector,
     clipboard: Option<Clipboard>,
     /// GDI name of a display whose mode this session changed.
@@ -75,6 +79,8 @@ impl WinPlatform {
             force_mirror_primary,
             auto_collapse_vdd_on_idle: true,
             extend_position,
+            claimed_vdds: Arc::new(Mutex::new(HashSet::new())),
+            claimed_vdd_gdi: None,
             injector: Injector::new(),
             clipboard,
             mode_changed: None,
@@ -87,6 +93,22 @@ impl WinPlatform {
     pub fn with_auto_collapse(mut self, enabled: bool) -> Self {
         self.auto_collapse_vdd_on_idle = enabled;
         self
+    }
+
+    pub fn with_claimed_vdds(mut self, claimed: Arc<Mutex<HashSet<String>>>) -> Self {
+        self.claimed_vdds = claimed;
+        self
+    }
+
+    fn release_claimed_vdd(&mut self, detach: bool) {
+        if let Some(gdi) = self.claimed_vdd_gdi.take() {
+            if let Ok(mut guard) = self.claimed_vdds.lock() {
+                guard.remove(&gdi);
+            }
+            if detach && self.auto_collapse_vdd_on_idle {
+                let _ = monitors::detach_vdd_monitor(&gdi);
+            }
+        }
     }
 
     fn pick(&self, monitors: &[Monitor], mirror: bool) -> usize {
@@ -141,29 +163,58 @@ impl Platform for WinPlatform {
     ) -> anyhow::Result<OpenedStream> {
         let plan = req.plan;
         let mirror_requested = plan.wants_mirror() || self.force_mirror_primary;
-        // Dynamically manage VDD attachment when a physical monitor (e.g. HDMI) is also present:
-        // - In Extend (2nd Monitor) mode: attach VDD if it was detached so phone becomes monitor #2.
-        // - In Mirror Main mode: detach unused VDD (if HDMI is active) to save GPU and prevent trapped apps.
+        // Dynamically claim/release a dedicated Virtual Display Driver monitor per session so
+        // 2nd, 3rd, 4th+ devices each get their own independent virtual monitor without colliding.
         if !mirror_requested {
-            let _ = monitors::set_vdd_attached(true);
+            let keep_existing = self.claimed_vdd_gdi.as_deref().is_some_and(|gdi| {
+                monitors::list()
+                    .map(|ms| ms.iter().any(|m| m.virtual_display && m.gdi_name == gdi))
+                    .unwrap_or(false)
+            });
+            if !keep_existing {
+                self.release_claimed_vdd(false);
+                if let Ok(mut guard) = self.claimed_vdds.lock() {
+                    if let Some(gdi) = monitors::attach_available_vdd(&guard) {
+                        guard.insert(gdi.clone());
+                        self.claimed_vdd_gdi = Some(gdi);
+                    }
+                }
+            }
         } else {
-            let _ = monitors::set_vdd_attached(false);
+            self.release_claimed_vdd(true);
+            // If no other sessions have claimed a VDD, also collapse any idle unclaimed VDD.
+            if self.auto_collapse_vdd_on_idle {
+                if let Ok(guard) = self.claimed_vdds.lock() {
+                    let _ = monitors::collapse_idle_vdd_except(&guard);
+                }
+            }
         }
         let monitors = monitors::list()?;
         if monitors.is_empty() {
             bail!("no monitor attached to the desktop");
         }
-        let idx = self
-            .pick(&monitors, mirror_requested)
-            .min(monitors.len() - 1);
+        let idx = if !mirror_requested {
+            if let Some(ref gdi) = self.claimed_vdd_gdi {
+                monitors
+                    .iter()
+                    .position(|m| m.gdi_name == *gdi)
+                    .unwrap_or_else(|| self.pick(&monitors, true))
+            } else {
+                // All available VDD monitors are already claimed by other devices (or VDD not installed).
+                self.pick(&monitors, true)
+            }
+        } else {
+            self.pick(&monitors, true)
+        }
+        .min(monitors.len() - 1);
         let mut m = monitors.into_iter().nth(idx).expect("index checked");
-        let extend = m.virtual_display && !mirror_requested;
+        let extend = m.virtual_display && !mirror_requested && self.claimed_vdd_gdi.as_deref() == Some(m.gdi_name.as_str());
         let mut notices = Vec::new();
-        if !mirror_requested && !m.virtual_display {
+        if !mirror_requested && !extend {
             notices.push((
                 notice::VIRTUAL_DISPLAY_UNAVAILABLE,
                 format!(
-                    "No virtual display found (install the Virtual Display Driver for an extra monitor); mirroring {}",
+                    "No free virtual display available (increase <count> in Virtual Display Driver vdd_settings.xml for more simultaneous monitors); mirroring {}",
                     if m.friendly_name.is_empty() { &m.gdi_name } else { &m.friendly_name }
                 ),
             ));
@@ -210,7 +261,7 @@ impl Platform for WinPlatform {
         if extend {
             let target_pos = crate::settings::ExtendPosition::from_stream_flags(plan.flags)
                 .unwrap_or(self.extend_position);
-            if monitors::position_vdd(target_pos) {
+            if monitors::position_vdd_by_gdi(Some(&m.gdi_name), target_pos) {
                 let gdi = m.gdi_name.clone();
                 if let Some(updated) = monitors::list()?.into_iter().find(|x| x.gdi_name == gdi) {
                     m = updated;
@@ -401,11 +452,15 @@ impl Platform for WinPlatform {
         if let Some(gdi) = self.mode_changed.take() {
             monitors::restore_mode(&gdi);
         }
-        // Clean up any extended VDD monitor when a physical display (HDMI) is present,
-        // gathering all windows (normal, maximized, and minimized) back to Primary so nothing stays trapped off-screen.
-        if self.auto_collapse_vdd_on_idle {
-            let _ = monitors::set_vdd_attached(false);
-        }
+        // Release and detach ONLY this session's claimed virtual display (rescuing only windows
+        // from this monitor so physical displays and other active device monitors stay untouched).
+        self.release_claimed_vdd(true);
+    }
+}
+
+impl Drop for WinPlatform {
+    fn drop(&mut self) {
+        self.release_claimed_vdd(false);
     }
 }
 
